@@ -273,16 +273,15 @@ bool llama_memory_recurrent::mamba_replay_select(
     }
 
     // A prefix already occupies the right columns. Move other rows left in order, before
-    // their sources can be overwritten.
+    // their sources can be overwritten. Batch the moves across recurrent layers.
     if (rows && (uint32_t) rows[n_keep-1] != n_keep - 1) {
         const uint32_t n_pend = n_rs_seq + 1;
         const uint32_t n_conv = hparams.ssm_d_conv - 1;
-        struct row_table {
-            ggml_tensor * tensor;
-            size_t offset, row_bytes;
-            bool host;
+        struct group {
+            ggml_backend_compact_rows_t compact = nullptr;
+            std::vector<ggml_backend_row_table> tables;
         };
-        std::vector<row_table> tables;
+        std::map<ggml_backend_buffer_type_t, group> groups;
         size_t scratch_size = 0;
         for (size_t il = 0; il < r_l.size(); ++il) {
             if (!r_l[il]) {
@@ -297,27 +296,43 @@ bool llama_memory_recurrent::mamba_replay_select(
                 const size_t width = t->ne[0] / (n_pend + (conv ? n_conv : mamba_replay_window));
                 const size_t stride = ggml_row_size(t->type, width);
                 const size_t offset = slot*t->nb[1] + (conv ? n_conv : cell.mamba_pend - n_rows)*stride;
-                const bool host = ggml_backend_buffer_is_host(t->buffer);
-                tables.push_back({ t, offset, stride, host });
-                if (!host) {
+                const auto buft = ggml_backend_buffer_get_type(t->buffer);
+                auto [it, inserted] = groups.try_emplace(buft);
+                auto & g = it->second;
+                if (inserted) {
+                    auto dev = ggml_backend_buft_get_device(buft);
+                    if (dev && ggml_backend_dev_buffer_type(dev) == buft) {
+                        g.compact = (ggml_backend_compact_rows_t) ggml_backend_reg_get_proc_address(
+                                ggml_backend_dev_backend_reg(dev), "ggml_backend_compact_rows");
+                    }
+                }
+                g.tables.push_back({ t, offset, stride });
+                if (!g.compact && !ggml_backend_buft_is_host(buft)) {
                     scratch_size = std::max(scratch_size, stride);
                 }
             }
         }
         std::vector<uint8_t> scratch(scratch_size);
-        for (const auto & t : tables) {
-            for (uint32_t i = 1; i < n_keep; ++i) {
-                if ((uint32_t) rows[i] == i) {
-                    continue;
-                }
-                const size_t from = t.offset + rows[i]*t.row_bytes;
-                const size_t to   = t.offset + i*t.row_bytes;
-                if (t.host) {
-                    auto * data = (uint8_t *) t.tensor->data;
-                    memcpy(data + to, data + from, t.row_bytes);
-                } else {
-                    ggml_backend_tensor_get(t.tensor, scratch.data(), from, t.row_bytes);
-                    ggml_backend_tensor_set(t.tensor, scratch.data(), to,   t.row_bytes);
+        for (const auto & [buft, g] : groups) {
+            if (g.compact) {
+                g.compact(g.tables.data(), g.tables.size(), rows, n_keep);
+                continue;
+            }
+            const bool host = ggml_backend_buft_is_host(buft);
+            for (const auto & t : g.tables) {
+                for (uint32_t i = 1; i < n_keep; ++i) {
+                    if ((uint32_t) rows[i] == i) {
+                        continue;
+                    }
+                    const size_t from = t.offset + rows[i]*t.row_bytes;
+                    const size_t to   = t.offset + i*t.row_bytes;
+                    if (host) {
+                        auto * data = (uint8_t *) t.tensor->data;
+                        memcpy(data + to, data + from, t.row_bytes);
+                    } else {
+                        ggml_backend_tensor_get(t.tensor, scratch.data(), from, t.row_bytes);
+                        ggml_backend_tensor_set(t.tensor, scratch.data(), to,   t.row_bytes);
+                    }
                 }
             }
         }
