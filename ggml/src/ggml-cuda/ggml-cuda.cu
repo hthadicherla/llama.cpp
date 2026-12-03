@@ -4532,6 +4532,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
             const int32_t K = ggml_get_op_params_i32(op, 0);
 
+            if (ggml_get_op_params_i32(op, 1) != 0) {
+                return false;
+            }
+
             if (op->src[3]->ne[0] == 1) {
                 // Mamba2
                 // (kernel only supports (d_state == 64 || d_state == 96 || d_state == 128 || d_state == 256) && d_head % 16 == 0)
