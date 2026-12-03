@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ReplaySSM examples: ordinary and speculative decoding</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --paper: #ffffff; --ink: #18232b; --muted: #495762; --line: #d8dfe3;
+    --saved: #144d8e; --saved-bg: #edf4fd; --saved-border: #a4c5e9;
+    --valid: #105949; --valid-bg: #e5f4ee; --valid-border: #9dcebb;
+    --stage: #594890; --stage-bg: #f2edfb; --stage-border: #c1afe1;
+    --stale: #596169; --stale-bg: #f3f4f5; --stale-border: #adb3b9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #0d1117; --ink: #e6edf3; --muted: #a5b3c0; --line: #303942;
+      --saved: #a5d1ff; --saved-bg: #142a42; --saved-border: #426c98;
+      --valid: #9ee5c9; --valid-bg: #112e27; --valid-border: #356652;
+      --stage: #d9c9ff; --stage-bg: #28223d; --stage-border: #665488;
+      --stale: #a7b0b8; --stale-bg: #1d232b; --stale-border: #56616b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink);
+    font: 16px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif; }
+  figure { margin: 0; padding: 14px 17px 6px; width: 100%; max-width: 760px; background: var(--paper); }
+  h1 { margin: 0; font-size: 23px; line-height: 1.2; font-weight: 650; letter-spacing: -.03em; }
+  .intro { margin: 4px 0 12px; color: var(--muted); font-size: 14px; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; text-align: left; }
+  col.step { width: 31%; } col.state { width: 15%; }
+  thead th { color: var(--muted); font-size: 13px; font-weight: 600; padding: 0 0 7px; }
+  tbody th, tbody td { vertical-align: top; border-top: 1px solid var(--line); padding: 9px 3px 9px 0; }
+  tbody th { font-size: 16px; font-weight: 620; }
+  .detail { display: block; margin-top: 5px; font-size: 14px; line-height: 1.3; font-weight: 400; color: var(--muted); }
+  .tokens { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .cell { display: inline-flex; align-items: center; justify-content: center; height: 29px; min-width: 31px;
+    padding: 0 7px; border: 1px solid; border-radius: 4px; white-space: nowrap;
+    font: 600 16px/1 ui-monospace,Consolas,monospace; }
+  .state-tag { color: var(--saved); border-color: var(--saved-border); background: var(--saved-bg); min-width: 45px; }
+  .valid { color: var(--valid); border-color: var(--valid-border); background: var(--valid-bg); }
+  .staged { color: var(--stage); border-color: var(--stage-border); background: var(--stage-bg); }
+  .rejected { color: var(--stale); border-color: var(--stale-border); background: var(--stale-bg);
+    border-style: dashed; text-decoration: line-through; text-decoration-thickness: 2px; }
+  .empty { color: var(--stale); border-color: var(--stale-border); background: var(--stale-bg); }
+  .earlier { font: 600 14px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif; }
+  @media (max-width: 550px) {
+    figure { padding: 12px 9px; } h1 { font-size: 20px; } .intro { margin-bottom: 10px; }
+    col.step { width: 29%; } col.state { width: 17%; } thead th { font-size: 11px; }
+    tbody th { font-size: 14px; } .detail { font-size: 12px; }
+    .tokens { gap: 3px; } .cell { min-width: 21px; padding: 0 4px; height: 25px; font-size: 13px; }
+    .earlier { font-size: 11px; }
+  }
+</style>
+</head>
+<body>
+<figure id="ordinary" aria-labelledby="ordinary-title">
+  <h1 id="ordinary-title">Ordinary decoding</h1>
+  <p class="intro">The window holds 16 rows. Start with 12 accepted rows after checkpoint S₀.</p>
+  <table>
+    <colgroup><col class="step"><col class="state"><col></colgroup>
+    <thead><tr><th scope="col">One token per call</th><th scope="col">Checkpoint</th><th scope="col">Valid input rows after decoding</th></tr></thead>
+    <tbody>
+      <tr>
+        <th scope="row">Decode a, then b, then c</th>
+        <td><span class="cell state-tag">S₀</span></td>
+        <td><div class="tokens"><span class="cell earlier valid">12 accepted</span><span class="cell valid">a</span><span class="cell valid">b</span><span class="cell valid">c</span></div>
+          <span class="detail">15 rows. Each call adds one token’s features.</span></td>
+      </tr>
+      <tr>
+        <th scope="row">Decode d</th>
+        <td><span class="cell state-tag">S₁</span></td>
+        <td><div class="tokens"><span class="cell earlier empty">0 valid rows</span></div>
+          <span class="detail">d fills the window. Replay all 16 rows into S₁.</span></td>
+      </tr>
+    </tbody>
+  </table>
+</figure>
+<figure id="speculative" aria-labelledby="speculative-title">
+  <h1 id="speculative-title">Speculative decoding</h1>
+  <p class="intro">Same 16-row window and 12 accepted rows. The target now verifies a block at a time.</p>
+  <table>
+    <colgroup><col class="step"><col class="state"><col></colgroup>
+    <thead><tr><th scope="col">Verification step</th><th scope="col">Checkpoint</th><th scope="col">Cached input rows</th></tr></thead>
+    <tbody>
+      <tr>
+        <th scope="row">Verify a, b, c, d<span class="detail">a is the anchor.</span></th>
+        <td><span class="cell state-tag">S₀</span></td>
+        <td><div class="tokens"><span class="cell earlier valid">12 accepted</span><span class="cell staged">a</span><span class="cell staged">b</span><span class="cell staged">c</span><span class="cell staged">d</span></div>
+          <span class="detail">All four fit. Stage their features and keep S₀.</span></td>
+      </tr>
+      <tr>
+        <th scope="row">Keep a and b<span class="detail">The target replaces c with r.</span></th>
+        <td><span class="cell state-tag">S₀</span></td>
+        <td><div class="tokens"><span class="cell earlier valid">12 accepted</span><span class="cell valid">a</span><span class="cell valid">b</span><del class="cell rejected">c</del><del class="cell rejected">d</del></div>
+          <span class="detail">14 rows are valid. The rejected suffix is ignored.</span></td>
+      </tr>
+      <tr>
+        <th scope="row">Verify r, e, f, g<span class="detail">r is the next anchor.</span></th>
+        <td><span class="cell state-tag">S₁</span></td>
+        <td><div class="tokens"><span class="cell staged">r</span><span class="cell staged">e</span><span class="cell staged">f</span><span class="cell staged">g</span></div>
+          <span class="detail">14 + 4 exceeds 16. Replay the 14 accepted rows into S₁, then stage the four new rows.</span></td>
+      </tr>
+    </tbody>
+  </table>
+</figure>
+</body>
+</html>
