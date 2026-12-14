@@ -154,6 +154,11 @@ llama_memory_recurrent::llama_memory_recurrent(
         }
     }
 
+    // Keep the scan output size stable across flushes, including single-token tails.
+    // A fused device scan masks checkpoint writes. A host scan would copy unchanged states.
+    mamba_fixed_output = mamba_window && n_rs_seq && n_seq_max == 1 &&
+                         ctx_map.size() == 1 && !ggml_backend_buft_is_host(ctx_map.begin()->first);
+
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "rs cache");
@@ -1580,8 +1585,8 @@ bool llama_memory_recurrent_context::writes_state(int i) const {
     return cell.rs_pend == 0 || (cell.rs_rep > 0 && cell.rs_pend == get_ubatch().n_seq_tokens);
 }
 
-bool llama_memory_recurrent_context::writes_state() const {
-    if (is_full || !mem->mamba_window) {
+bool llama_memory_recurrent_context::needs_state_output() const {
+    if (is_full || !mem->mamba_window || mem->mamba_fixed_output) {
         return true;
     }
     for (uint32_t i = 0; i < get_ubatch().n_seqs; ++i) {

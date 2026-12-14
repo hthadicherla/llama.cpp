@@ -948,6 +948,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // handle model and download
         common_models_handler handler = common_models_handler_init(params, ctx_arg.ex);
         common_models_handler_apply(handler, params);
+        if (ctx_arg.ex == LLAMA_EXAMPLE_SPECULATIVE && params.speculative.has_tree()) {
+            throw std::invalid_argument("LiteTree verification requires llama-server or llama-cli");
+        }
 
         // model is required (except for server)
         // TODO @ngxson : maybe show a list of available models in CLI in this case

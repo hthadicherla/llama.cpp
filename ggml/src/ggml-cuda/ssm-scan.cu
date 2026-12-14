@@ -180,14 +180,14 @@ __global__ void __launch_bounds__(d_state, 1)
         return;
     }
 
-    const int head_idx =  warp_idx / d_head;
-    const int head_off = (warp_idx % d_head) * sizeof(float);
-    const int seq_idx  = blockIdx.y;
+    const int     head_idx =  warp_idx / d_head;
+    const int     head_off = (warp_idx % d_head) * sizeof(float);
+    const int64_t seq_idx  = blockIdx.y;
 
     const int group_off = (head_idx / (n_head / n_group)) * d_state * sizeof(float);
 
     // TODO: refactor strides to be in elements/floats instead of bytes to be cleaner and consistent with the rest of the codebase
-    const int s_idx = replay ? seq_idx : src6[seq_idx];
+    const int64_t s_idx = replay ? seq_idx : src6[seq_idx];
     const float * s0_warp = (const float *) ((const char *) src0 + s_idx * src0_nb3 + head_idx * src0_nb2 + head_off * d_state);
     const float * x_warp  = (const float *) ((const char *) src1 + (seq_idx * src1_nb3) + (warp_idx * sizeof(float)));
     const float * dt_warp = (const float *) ((const char *) src2 + (seq_idx * src2_nb2) + head_idx * sizeof(float));
@@ -212,6 +212,13 @@ __global__ void __launch_bounds__(d_state, 1)
         state[j] = s0_warp[WARP_SIZE * j + lane];
     }
 
+    // A warp owns one channel. Prepare the decay and input for each row in parallel,
+    // then apply them in order to preserve the scan's FP32 rounding.
+    auto factors = [&](float x, float dt) {
+        const float step = dt <= 20.0f ? log1pf(expf(dt)) : dt;
+        return make_float2(expf(step * A_warp[0]), x * step);
+    };
+
     const bool update = K > 0 && (!replay || !rep.update || rep.update[seq_idx]);
     if constexpr (replay) {
         // If another sequence needs a checkpoint, preserve this row in the returned state.
@@ -227,17 +234,21 @@ __global__ void __launch_bounds__(d_state, 1)
         if (n_rep < 0 || n_rep > rep.n_pend) {
             __trap();
         }
-        for (int i = 0; i < n_rep; ++i) {
-            const int64_t t = seq_idx * rep.n_pend + i;
-            const float dt = rep.dt[t * n_head + head_idx];
-            const float step = dt <= 20.0f ? log1pf(expf(dt)) : dt;
-            const float dA = expf(step * A_warp[0]);
-            const float x_dt = rep.x[t * stride_y + warp_idx] * step;
-            const float * B = rep.B + t * n_group * d_state + group_off / sizeof(float);
+        for (int64_t base = 0; base < n_rep; base += WARP_SIZE) {
+            const int64_t row = seq_idx * rep.n_pend + base + lane;
+            const float2 f = base + lane < n_rep
+                ? factors(rep.x[row * stride_y + warp_idx], rep.dt[row * n_head + head_idx]) : float2{};
+#pragma unroll 4
+            for (int i = 0; i < WARP_SIZE && base + i < n_rep; ++i) {
+                const int64_t t = seq_idx * rep.n_pend + base + i;
+                const float dA = ggml_cuda_shfl(f.x, i, WARP_SIZE);
+                const float x_dt = ggml_cuda_shfl(f.y, i, WARP_SIZE);
+                const float * B = rep.B + t * n_group * d_state + group_off / sizeof(float);
 #pragma unroll
-            for (int j = 0; j < c_factor; ++j) {
-                // Match the scan's rounding of the decayed state before the fused input update.
-                state[j] = fmaf(B[WARP_SIZE * j + lane], x_dt, __fmul_rn(state[j], dA));
+                for (int j = 0; j < c_factor; ++j) {
+                    // Match the scan's rounding of the decayed state before the fused input update.
+                    state[j] = fmaf(B[WARP_SIZE * j + lane], x_dt, __fmul_rn(state[j], dA));
+                }
             }
         }
         if (update && rep.keep) {
@@ -248,12 +259,16 @@ __global__ void __launch_bounds__(d_state, 1)
         }
     }
 
+    const bool short_block = replay && n_tok <= WARP_SIZE;
+    const float2 current = short_block && lane < n_tok
+        ? factors(x_warp[lane * stride_x], dt_warp[lane * stride_dt]) : float2{};
+    [[maybe_unused]] const int my_parent = tree && replay && lane < n_tok ? parents[lane] : -1;
     for (int64_t i = 0; i < n_tok; i++) {
         if constexpr (tree && replay) {
             // Each lane owns its state elements. Save only columns a later sibling could revisit.
             __shared__ float saved[8 - 2][c_factor][d_state];
             if (i > 0) {
-                const int parent = parents[i];
+                const int parent = ggml_cuda_shfl(my_parent, i, WARP_SIZE);
                 if (parent < 0 || parent >= i) {
                     __trap();
                 }
@@ -276,13 +291,13 @@ __global__ void __launch_bounds__(d_state, 1)
                 state[j] = parent_state[WARP_SIZE * j + lane];
             }
         }
-        // NOTE: dt_soft_plus, dA and x_dt have the same value for a warp here.
-        // Recalculation is intentional; sharing via shuffles/smem proved slower due to sync overhead.
-        const float dt_soft_plus = (dt_warp[i * stride_dt] <= 20.0f ? log1pf(expf(dt_warp[i * stride_dt])) : dt_warp[i * stride_dt]);
-
+        // Ordinary scans still recompute the scalar terms per lane to avoid shuffle overhead.
+        const float2 f = short_block
+            ? make_float2(ggml_cuda_shfl(current.x, i, WARP_SIZE), ggml_cuda_shfl(current.y, i, WARP_SIZE))
+            : factors(x_warp[i * stride_x], dt_warp[i * stride_dt]);
+        const float dA = f.x;
+        const float x_dt = f.y;
         state_sum = 0.0f;
-        const float dA   = expf(dt_soft_plus * A_warp[0]);
-        const float x_dt = x_warp[i * stride_x] * dt_soft_plus;
 #pragma unroll
         for (int j = 0; j < c_factor; j++) {
             const float B_val = B_warp[i * stride_B + WARP_SIZE * j + lane];

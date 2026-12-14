@@ -83,6 +83,7 @@ public:
     bool rs_replay = false;
     uint32_t mamba_window = 0;
     uint32_t mamba_capacity = 0; // pending inputs per sequence
+    bool     mamba_fixed_output = false;
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
@@ -209,7 +210,7 @@ public:
 
     bool     get_rs_replay() const;
     bool     writes_state(int i) const;
-    bool     writes_state() const;
+    bool     needs_state_output() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 

@@ -301,7 +301,13 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         if (inp->has_rep) {
             const int64_t n_pend = inp->n_pend;
             const bool keep = inp->input_rows ? cparams.n_rs_seq > 0 : n_seq_tokens >= 2 && n_seq_tokens <= cparams.n_rs_seq + 1;
-            auto active = [&](ggml_tensor * t) { return build_rs(inp, t, t->ne[0], n_seqs); };
+            auto active = [&](ggml_tensor * t) {
+                // With every sequence already in place, avoid building empty gathers and copies for each cache.
+                if (inp->rs_in_place) {
+                    return t->ne[1] == n_seqs ? t : ggml_view_2d(ctx0, t, t->ne[0], n_seqs, t->nb[1], kv_head*t->nb[1]);
+                }
+                return build_rs(inp, t, t->ne[0], n_seqs);
+            };
             auto * state = ggml_reshape_4d(ctx0, active(ssm_states_all), d_state, head_dim, n_head, n_seqs);
             auto * px  = ggml_reshape_4d(ctx0, active(mctx_cur->get_spv_l(il)),  head_dim, n_head, n_pend, n_seqs);
             auto * pdt = ggml_reshape_3d(ctx0, active(mctx_cur->get_spgb_l(il)), n_head, n_pend, n_seqs);
