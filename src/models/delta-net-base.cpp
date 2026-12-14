@@ -178,9 +178,14 @@ ggml_tensor * llm_graph_context::build_conv_state_replay(
 
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
+    if (ubatch.tree) {
+        // Use the contiguous concat kernel for the packed convolution slice.
+        x = ggml_cont(ctx0, x);
+    }
     ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
 
-    ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+    // Tree verification gathers whole columns before transposing the per-node windows.
+    ggml_tensor * conv_input = ubatch.tree ? cols : ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     cb(conv_input, "conv_input", il);
 
     // Keep the convolution window aligned with the same pending count as the SSM inputs.

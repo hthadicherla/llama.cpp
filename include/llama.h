@@ -1120,7 +1120,7 @@ extern "C" {
     // Evaluate up to eight candidate nodes in one Nemotron-H hybrid decoder pass.
     // Use one sequence, one output per token, and consecutive positions starting
     // immediately after its committed prefix. parents[0] = -1 and parents[i] < i.
-    // Allocate at least n_nodes - 1 recurrent snapshots. After a successful decode,
+    // Set n_rs_seq to at least n_nodes - 1. After a successful decode,
     // call llama_tree_commit before decoding again, clearing memory, or restoring state.
     // accepted_node=0 keeps only the root input.
     LLAMA_API int32_t llama_decode_tree(struct llama_context * ctx,

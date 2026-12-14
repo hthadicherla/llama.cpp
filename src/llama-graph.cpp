@@ -584,9 +584,8 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
-    if (tree_parents) {
+    if (tree_conv_rows) {
         const auto & tree = *ubatch->tree;
-        ggml_backend_tensor_set(tree_parents, tree.parent.data(), 0, tree.n_nodes*sizeof(int32_t));
         const int width = tree_conv_rows->ne[0] / tree.n_nodes;
         std::vector<int32_t> rows(tree_conv_rows->ne[0]);
         std::array<int32_t, llama_tree_batch::max_nodes> slots;
@@ -600,7 +599,10 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
             }
         }
         ggml_backend_tensor_set(tree_conv_rows, rows.data(), 0, rows.size()*sizeof(int32_t));
-        ggml_backend_tensor_set(tree_snapshot_rows, slots.data(), 0, tree.n_nodes*sizeof(int32_t));
+        if (tree_parents) {
+            ggml_backend_tensor_set(tree_parents, tree.parent.data(), 0, tree.n_nodes*sizeof(int32_t));
+            ggml_backend_tensor_set(tree_snapshot_rows, slots.data(), 0, tree.n_nodes*sizeof(int32_t));
+        }
     }
 
     const int64_t n_rs = mctx->get_n_rs();
@@ -632,12 +634,16 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     GGML_ASSERT(!cols || ggml_backend_buffer_is_host(rep_cols->buffer));
     GGML_ASSERT(!input_rows || ggml_backend_buffer_is_host(input_rows->buffer));
 
+    if (rep_n->ne[1] > 2) {
+        std::copy_n(ubatch->tree->parent.begin(), ubatch->n_tokens, reps + 2);
+    }
+
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
         reps[s] = n_rep;
-        if (rep_n->ne[1] == 2) {
+        if (rep_n->ne[1] >= 2) {
             const bool update = mctx->writes_state(s);
             reps[n_seqs + s] = update;
             if (input_rows) {
@@ -671,7 +677,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params, const llama_
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
 
-    return res && write_state == mctx->writes_state();
+    return res && write_state == (params.ubatch.tree || mctx->writes_state());
 }
 
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
@@ -4301,7 +4307,8 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
         inp->n_conv = std::max(n_conv_r, n_conv_p);
         inp->n_pend = std::max<uint32_t>(cparams.ssm_replay_window, cparams.n_rs_seq + 1);
-        inp->write_state = mctx_cur->writes_state();
+        // Keep one graph across tree rounds. The per-sequence mask controls checkpoint writes.
+        inp->write_state = ubatch.tree || mctx_cur->writes_state();
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
         ggml_set_input(inp->rep_cols);
@@ -4321,9 +4328,11 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
             inp->input_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_cols, n_seqs);
             ggml_set_input(inp->input_rows);
             ggml_set_name(inp->input_rows, "ssm_input_rows");
+            inp->feature_rows = ggml_view_2d(ctx0, inp->input_rows, ubatch.n_seq_tokens, n_seqs, inp->input_rows->nb[1], 0);
         }
         const bool mask = append || (cparams.ssm_replay_window && !cparams.n_rs_seq);
-        inp->rep_n = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_seqs, mask ? 2 : 1);
+        const int64_t n_cols = ubatch.tree && ubatch.n_tokens > 1 ? 2 + ubatch.n_tokens : (mask ? 2 : 1);
+        inp->rep_n = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_seqs, n_cols);
         ggml_set_input(inp->rep_n);
         ggml_set_name(inp->rep_n, "rs_rep_n");
     }
@@ -4470,12 +4479,14 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
     if (ubatch.tree) {
-        inp_rs->tree_parents = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
         inp_rs->tree_conv_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens*hparams.ssm_d_conv);
-        inp_rs->tree_snapshot_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
-        ggml_set_input(inp_rs->tree_parents);
         ggml_set_input(inp_rs->tree_conv_rows);
-        ggml_set_input(inp_rs->tree_snapshot_rows);
+        if (!inp_rs->has_rep) {
+            inp_rs->tree_parents = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            inp_rs->tree_snapshot_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            ggml_set_input(inp_rs->tree_parents);
+            ggml_set_input(inp_rs->tree_snapshot_rows);
+        }
     }
     auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
 

@@ -5918,7 +5918,8 @@ struct ggml_tensor * ggml_ssm_scan_ext(
             GGML_ASSERT(pend_B->ne[0] == d_state && pend_B->ne[1] == B->ne[1] && pend_B->ne[2] == n_pend && pend_B->ne[3] == n_seqs);
             GGML_ASSERT(n_rep->type == GGML_TYPE_I32 && ggml_is_contiguous(n_rep) && ggml_is_matrix(n_rep));
             GGML_ASSERT(n_rep->ne[0] == n_seqs);
-            GGML_ASSERT(n_rep->ne[1] == 1 || n_rep->ne[1] == 2);
+            GGML_ASSERT(n_rep->ne[1] == 1 || n_rep->ne[1] == 2 ||
+                        (keep && n_seqs == 1 && n_seq_tokens <= 8 && n_rep->ne[1] == 2 + n_seq_tokens));
         } else {
             GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_seqs && ggml_is_vector(ids));
         }

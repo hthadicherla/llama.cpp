@@ -249,7 +249,25 @@ __global__ void __launch_bounds__(d_state, 1)
     }
 
     for (int64_t i = 0; i < n_tok; i++) {
-        if (tree && i > 0 && parents[i] != i - 1) {
+        if constexpr (tree && replay) {
+            // Each lane owns its state elements. Save only columns a later sibling could revisit.
+            __shared__ float saved[8 - 2][c_factor][d_state];
+            if (i > 0) {
+                const int parent = parents[i];
+                if (parent < 0 || parent >= i) {
+                    __trap();
+                }
+#pragma unroll
+                for (int j = 0; j < c_factor; ++j) {
+                    if (i + 1 < n_tok) {
+                        saved[i - 1][j][threadIdx.x] = state[j];
+                    }
+                    if (parent != i - 1) {
+                        state[j] = saved[parent][j][threadIdx.x];
+                    }
+                }
+            }
+        } else if (tree && i > 0 && parents[i] != i - 1) {
             // Each lane owns its state components for every node in the tree.
             const int64_t slot = n_tok - 1 - parents[i];
             const float * parent_state = (const float *) ((const char *) s_warp + slot * s_slot_bytes);
@@ -901,6 +919,10 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
         rep.update = src6->ne[1] >= 2 ? src6_d + n_s : nullptr;
         rep.n_pend = dst->src[6]->ne[2];
         rep.keep   = ggml_get_op_params_i32(dst, 1) == 2;
+        if (src6->ne[1] > 2) {
+            GGML_ASSERT(n_s == 1 && n_t <= 8 && src6->ne[1] == 2 + n_t && rep.keep);
+            parents = src6_d + 2;
+        }
     }
     const auto scan = [&](int64_t n_tokens) {
         const auto launch = replay ? ssm_scan_f32_cuda<true> : ssm_scan_f32_cuda<false>;

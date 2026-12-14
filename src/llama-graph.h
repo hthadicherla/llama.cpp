@@ -357,6 +357,7 @@ public:
     bool          has_rep  = false;
     bool          write_state = true;
     ggml_tensor * input_rows = nullptr; // columns for appending the current block to each history
+    ggml_tensor * feature_rows = nullptr; // view excluding the extra convolution columns, shared by all layers
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq
     ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens and optional state update mask

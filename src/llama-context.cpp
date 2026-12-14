@@ -2239,7 +2239,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 int llama_context::decode_tree(const llama_batch_ext & batch, const int32_t * parents) {
     const size_t n = batch.tokens.size();
-    if (cparams.rs_replay || !parents || n == 0 || n > llama_tree_batch::max_nodes || n > cparams.n_ubatch ||
+    if (!parents || n == 0 || n > llama_tree_batch::max_nodes || n > cparams.n_ubatch ||
         n - 1 > cparams.n_rs_seq || parents[0] != -1 || !cparams.causal_attn ||
         (model.arch != LLM_ARCH_NEMOTRON_H && model.arch != LLM_ARCH_NEMOTRON_H_MOE) ||
         cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || !dynamic_cast<llama_memory_hybrid *>(memory.get())) {
@@ -2290,6 +2290,9 @@ int llama_context::commit_tree(int accepted) {
         return -1;
     }
     auto * hybrid = static_cast<llama_memory_hybrid *>(memory.get());
+    if (hybrid->get_mem_recr()->mamba_capacity && pending_tree->depth[accepted] != accepted) {
+        synchronize(); // finish staging the rows before moving them outside the graph
+    }
     if (!hybrid->commit_tree(*pending_tree, accepted)) {
         return -1;
     }

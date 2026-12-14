@@ -3209,7 +3209,9 @@ struct ggml_cplan ggml_graph_plan(
 
                 case GGML_OP_SSM_SCAN:
                     if (node->src[9]) {
-                        cur = sizeof(float)*node->src[0]->ne[0]*n_tasks;
+                        // A tree needs one column per node so siblings can read the same parent.
+                        const int64_t cols = node->src[9]->ne[1] > 2 ? node->src[1]->ne[2] : 1;
+                        cur = sizeof(float)*node->src[0]->ne[0]*cols*n_tasks;
                     } break;
                 case GGML_OP_CROSS_ENTROPY_LOSS:
                     {

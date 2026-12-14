@@ -210,17 +210,65 @@ void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
     }
 }
 
+// The accepted path is in increasing node order. Move each row left across all layers
+// before reusing its source column as the next destination.
+static void compact_tree_inputs(const llama_memory_recurrent & mem, const llama_tree_batch & tree,
+                                int accepted, int slot, int start, int n_conv) {
+    ggml_context_ptr ctx(ggml_init({ 8*mem.r_l.size()*ggml_tensor_overhead(), nullptr, true }));
+    std::vector<const ggml_tensor *> src;
+    std::vector<ggml_tensor *> dst;
+    for (int node = 1; node <= accepted; ++node) {
+        const int depth = tree.depth[node];
+        if (depth == node || !(tree.ancestors[accepted] & (1u << node))) {
+            continue;
+        }
+        src.clear();
+        dst.clear();
+        ggml_reset(ctx.get());
+        for (size_t il = 0; il < mem.r_l.size(); ++il) {
+            if (!mem.r_l[il]) {
+                continue;
+            }
+            for (auto * cache : { mem.r_l[il], mem.spv_l[il], mem.spgb_l[il], mem.spk_l[il] }) {
+                const int past = cache == mem.r_l[il] ? n_conv : 0;
+                const int64_t width = cache->ne[0] / (mem.mamba_capacity + past);
+                auto row = [&](int i) {
+                    const size_t offset = slot*cache->nb[1] + (past + start + i)*ggml_row_size(cache->type, width);
+                    auto * view = ggml_view_1d(ctx.get(), cache, width, offset);
+                    GGML_ASSERT(ggml_backend_view_init(view) == GGML_STATUS_SUCCESS);
+                    return view;
+                };
+                src.push_back(row(node));
+                dst.push_back(row(depth));
+            }
+        }
+        ggml_backend_tensor_copy_n(src.data(), dst.data(), src.size());
+    }
+}
+
 bool llama_memory_hybrid::commit_tree(const llama_tree_batch & tree, int accepted) {
     const int tail = mem_recr->cells[tree.seq_id].tail;
     if (tail < 0) {
         return false;
     }
     auto & cell = mem_recr->cells[tail];
+    if (mem_recr->mamba_capacity && tree.n_nodes > 1 &&
+            (cell.rs_pend < (uint32_t) tree.n_nodes || cell.rs_pend > mem_recr->mamba_capacity)) {
+        return false;
+    }
     if (cell.pos != tree.root + tree.n_nodes - 1 || cell.seq_id.size() != 1 ||
         !mem_attn->commit_tree(tree, accepted)) {
         return false;
     }
-    mem_recr->set_rs_idx(tree.seq_id, tree.n_nodes - 1 - accepted);
+    if (!mem_recr->mamba_capacity) {
+        mem_recr->set_rs_idx(tree.seq_id, tree.n_nodes - 1 - accepted);
+    } else if (tree.n_nodes > 1) {
+        const int start = cell.rs_pend - tree.n_nodes;
+        if (accepted != tree.depth[accepted]) {
+            compact_tree_inputs(*mem_recr, tree, accepted, tail, start, hparams.ssm_d_conv - 1);
+        }
+        cell.rs_pend = start + tree.depth[accepted] + 1;
+    }
     cell.pos = tree.root + tree.depth[accepted];
     cell.rs_max = 0; // earlier snapshot planes may belong to siblings
     return true;
