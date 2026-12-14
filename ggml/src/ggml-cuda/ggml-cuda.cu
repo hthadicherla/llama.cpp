@@ -1202,11 +1202,14 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    // The caller groups destinations by buffer type.
+    [[maybe_unused]] bool same_device = true;
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
         if (!ggml_backend_buffer_is_cuda(src_buf)) {
             return false;
         }
+        same_device &= src_buf->buft == buffer->buft;
     }
 
 #ifdef GGML_CUDA_NO_PEER_COPY
@@ -1224,6 +1227,12 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 #endif
 
     ggml_cuda_set_device(dst_ctx->device);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (same_device && ggml_cuda_cpy_tensor_n(srcs, dsts, n_tensors)) {
+        return true;
+    }
+#endif
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
