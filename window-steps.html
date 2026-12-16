@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>ReplaySSM rollback and window examples</title>
+<style>
+:root {
+ color-scheme:light dark;
+ --bg:#fff; --fg:#172332; --muted:#48586b; --line:#d5dee7; --soft:#f6f8fa;
+ --blue:#185899; --bgb:#ecf5ff; --bd:#a3c9ec;
+ --green:#066749; --bgg:#e2f6ee; --gd:#8bcbb2;
+ --purple:#663aa2; --bgp:#f2edfd; --pd:#c2adea;
+ --gone:#667281; --dash:#a6b0bd;
+}
+@media(prefers-color-scheme:dark) {
+ :root {
+ --bg:#0d1117; --fg:#ecf1f6; --muted:#adbccc; --line:#303b47; --soft:#171e27;
+ --blue:#a6d1ff; --bgb:#112c46; --bd:#386594;
+ --green:#8fefc5; --bgg:#0e3029; --gd:#377c63;
+ --purple:#d8befd; --bgp:#2c2142; --pd:#7555a3;
+ --gone:#adbac7; --dash:#5c6978;
+ }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.33 "Segoe UI",Arial,sans-serif}
+figure{width:700px;margin:0 0 30px;padding:5px 4px}
+h2{margin:0;font:650 21px/27px "Segoe UI",Arial,sans-serif;letter-spacing:-.38px}
+figcaption{margin:4px 0 10px;color:var(--muted);font-size:14.5px}
+.line{display:grid;grid-template-columns:138px 320px auto;align-items:center;gap:14px;min-height:45px;border-top:1px solid var(--line)}
+.line b{font-size:15.5px;font-weight:600}
+.note{font-size:14px;color:var(--muted);line-height:1.28;padding:5px 0}
+.note strong{color:var(--fg);font-weight:600}
+.bar{display:flex;align-items:center;gap:5px;min-height:70px}
+.bar span,.bar del{display:flex;flex-direction:column;justify-content:center;align-items:center;font:600 14px/1.15 "Segoe UI",sans-serif;border:1px solid;border-radius:5px}
+.bar span{color:var(--green);background:var(--bgg);border-color:var(--gd)}
+.bar .group{flex:1;height:58px}
+.bar .new{color:var(--purple);background:var(--bgp);border-color:var(--pd)}
+.bar del{border:1px dashed var(--dash);color:var(--gone);background:var(--soft);text-decoration:none}
+.bar del i{text-decoration:line-through;text-decoration-thickness:1.5px}
+.bar .free{background:var(--soft);border:1px dashed var(--dash);color:var(--muted);font-weight:400}
+.stack .checkpoint{height:58px;width:115px;color:var(--blue);background:var(--bgb);border-color:var(--bd);font:600 14px/1 "Segoe UI",sans-serif}
+.stack>i{color:var(--muted);text-align:center;width:19px;font:16px/1 "Segoe UI",sans-serif}
+.stack .checkpoint.end{width:97px}
+.stack.last{gap:4px}
+.stack.last .checkpoint:first-child{width:106px}
+.bar .vector{width:40px;height:58px;flex:none}
+.bar .vector i{display:block;width:100%;text-align:center;font:600 14px/17px "Segoe UI",sans-serif}
+.bar .vector sub{font-size:11px;vertical-align:baseline;position:relative;bottom:-2px;margin-left:1px;line-height:0}
+.line .note{font-size:14px;line-height:1.28;text-wrap:pretty}
+</style>
+<figure id="rollback-steps">
+<h2>Speculative rollback</h2>
+<figcaption>Each layer caches one full state per sequence and the inputs x, dt and B for each token.</figcaption>
+<div class="line">
+  <b>Verify a, b, c, d</b>
+  <div class="bar stack"><span class="checkpoint">State before a</span><i>+</i><span class="vector new"><i>x<sub>a</sub></i><i>dt<sub>a</sub></i><i>B<sub>a</sub></i></span><span class="vector new"><i>x<sub>b</sub></i><i>dt<sub>b</sub></i><i>B<sub>b</sub></i></span><span class="vector new"><i>x<sub>c</sub></i><i>dt<sub>c</sub></i><i>B<sub>c</sub></i></span><span class="vector new"><i>x<sub>d</sub></i><i>dt<sub>d</sub></i><i>B<sub>d</sub></i></span></div>
+  <div class="note">Cache inputs for a and drafts b, c and d. Keep the starting state.</div>
+</div>
+<div class="line">
+  <b>Accept b, reject c</b>
+  <div class="bar stack"><span class="checkpoint">State before a</span><i>+</i><span class="vector"><i>x<sub>a</sub></i><i>dt<sub>a</sub></i><i>B<sub>a</sub></i></span><span class="vector"><i>x<sub>b</sub></i><i>dt<sub>b</sub></i><i>B<sub>b</sub></i></span><del class="vector"><i>x<sub>c</sub></i><i>dt<sub>c</sub></i><i>B<sub>c</sub></i></del><del class="vector"><i>x<sub>d</sub></i><i>dt<sub>d</sub></i><i>B<sub>d</sub></i></del></div>
+  <div class="note">Only a and b remain valid.<br>The sampler replaces c with r.</div>
+</div>
+<div class="line">
+  <b>Next scan</b>
+  <div class="bar stack last"><span class="checkpoint">State before a</span><i>→</i><span class="vector"><i>x<sub>a</sub></i><i>dt<sub>a</sub></i><i>B<sub>a</sub></i></span><span class="vector"><i>x<sub>b</sub></i><i>dt<sub>b</sub></i><i>B<sub>b</sub></i></span><i>→</i><span class="checkpoint end">State after b</span></div>
+  <div class="note"><strong>Replay the inputs for a and b.</strong> Save the state after b, then process r.</div>
+</div>
+</figure>
+<figure id="ordinary-steps">
+<h2>Ordinary decoding</h2>
+<figcaption>Each layer keeps one checkpoint per sequence. Each of the 16 slots holds x, dt and B for one token.</figcaption>
+<div class="line">
+  <b>Decode a → b → c</b>
+  <div class="bar"><span class="group">12 earlier inputs</span><span class="vector"><i>x<sub>a</sub></i><i>dt<sub>a</sub></i><i>B<sub>a</sub></i></span><span class="vector"><i>x<sub>b</sub></i><i>dt<sub>b</sub></i><i>B<sub>b</sub></i></span><span class="vector"><i>x<sub>c</sub></i><i>dt<sub>c</sub></i><i>B<sub>c</sub></i></span><span class="vector free"></span></div>
+  <div class="note">15 of 16 slots filled.<br>Keep the current checkpoint.</div>
+</div>
+<div class="line">
+  <b>Decode d</b>
+  <div class="bar"><span class="group">12 earlier inputs</span><span class="vector"><i>x<sub>a</sub></i><i>dt<sub>a</sub></i><i>B<sub>a</sub></i></span><span class="vector"><i>x<sub>b</sub></i><i>dt<sub>b</sub></i><i>B<sub>b</sub></i></span><span class="vector"><i>x<sub>c</sub></i><i>dt<sub>c</sub></i><i>B<sub>c</sub></i></span><span class="vector"><i>x<sub>d</sub></i><i>dt<sub>d</sub></i><i>B<sub>d</sub></i></span></div>
+  <div class="note">Token d fills the window.<br><strong>Save the state after d.</strong></div>
+</div>
+<div class="line">
+  <b>Reset the count</b>
+  <div class="bar"><span class="group all free">16 free slots</span></div>
+  <div class="note">The next token starts from the new checkpoint.</div>
+</div>
+</figure>
+<figure id="speculative-steps">
+<h2>Speculative verification</h2>
+<figcaption>Each layer keeps one checkpoint per sequence. Each of the 16 slots holds x, dt and B for one token.</figcaption>
+<div class="line">
+  <b>Verify a, b, c, d</b>
+  <div class="bar"><span class="group">12 earlier inputs</span><span class="vector new"><i>x<sub>a</sub></i><i>dt<sub>a</sub></i><i>B<sub>a</sub></i></span><span class="vector new"><i>x<sub>b</sub></i><i>dt<sub>b</sub></i><i>B<sub>b</sub></i></span><span class="vector new"><i>x<sub>c</sub></i><i>dt<sub>c</sub></i><i>B<sub>c</sub></i></span><span class="vector new"><i>x<sub>d</sub></i><i>dt<sub>d</sub></i><i>B<sub>d</sub></i></span></div>
+  <div class="note">12 + 4 fits. Drafts b, c and d are pending.<br><strong>Keep the checkpoint.</strong></div>
+</div>
+<div class="line">
+  <b>Keep a and b</b>
+  <div class="bar"><span class="group">12 earlier inputs</span><span class="vector"><i>x<sub>a</sub></i><i>dt<sub>a</sub></i><i>B<sub>a</sub></i></span><span class="vector"><i>x<sub>b</sub></i><i>dt<sub>b</sub></i><i>B<sub>b</sub></i></span><del class="vector"><i>x<sub>c</sub></i><i>dt<sub>c</sub></i><i>B<sub>c</sub></i></del><del class="vector"><i>x<sub>d</sub></i><i>dt<sub>d</sub></i><i>B<sub>d</sub></i></del></div>
+  <div class="note">14 inputs remain valid.<br>The sampler replaces c with r.</div>
+</div>
+<div class="line">
+  <b>Verify r, e, f, g</b>
+  <div class="bar"><span class="vector new"><i>x<sub>r</sub></i><i>dt<sub>r</sub></i><i>B<sub>r</sub></i></span><span class="vector new"><i>x<sub>e</sub></i><i>dt<sub>e</sub></i><i>B<sub>e</sub></i></span><span class="vector new"><i>x<sub>f</sub></i><i>dt<sub>f</sub></i><i>B<sub>f</sub></i></span><span class="vector new"><i>x<sub>g</sub></i><i>dt<sub>g</sub></i><i>B<sub>g</sub></i></span><span class="group free">12 free slots</span></div>
+  <div class="note">14 + 4 exceeds 16.<br><strong>Save the state after b,</strong><br>then process r, e, f and g.</div>
+</div>
+</figure>
+</html>
