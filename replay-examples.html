@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>ReplaySSM examples for Mamba-2</title>
+<style>
+:root {
+ color-scheme:light dark;
+ --bg:#fff; --fg:#172332; --muted:#48586b; --line:#d5dee7; --soft:#f6f8fa;
+ --blue:#185899; --bgb:#ecf5ff; --bd:#a3c9ec;
+ --green:#066749; --bgg:#e2f6ee; --gd:#8bcbb2;
+ --purple:#663aa2; --bgp:#f2edfd; --pd:#c2adea;
+ --gone:#667281; --dash:#a6b0bd;
+}
+@media(prefers-color-scheme:dark) {
+ :root {
+ --bg:#0d1117; --fg:#ecf1f6; --muted:#adbccc; --line:#303b47; --soft:#171e27;
+ --blue:#a6d1ff; --bgb:#112c46; --bd:#386594;
+ --green:#8fefc5; --bgg:#0e3029; --gd:#377c63;
+ --purple:#d8befd; --bgp:#2c2142; --pd:#7555a3;
+ --gone:#adbac7; --dash:#5c6978;
+ }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.33 "Segoe UI",Arial,sans-serif}
+figure{width:700px;margin:0 0 36px;padding:10px 4px 7px}
+h2,p{margin:0}
+h2{font-size:18px;line-height:1.25;font-weight:650;letter-spacing:-.25px}
+p{color:var(--muted);font-size:14px}
+b,strong{font-weight:620;color:var(--fg)}
+.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.line{display:grid;grid-template-columns:173px 268px 1fr;gap:13px;align-items:center;min-height:51px}
+.line+.line{border-top:1px solid var(--line)}
+.cap{display:flex;align-items:baseline;gap:10px;border-bottom:1px solid var(--line);padding:6px 0 6px}
+.cap b{font-size:16px}
+.cap span{font-size:14px;color:var(--muted)}
+.bar{display:flex;gap:4px;align-items:center;height:32px}
+.bar span,.bar del{display:flex;justify-content:center;align-items:center;font:600 16px/1 Consolas,monospace;width:30px;height:29px;border-radius:5px;border:1px solid}
+.bar .prev{width:132px;font:600 13.5px/1 "Segoe UI",sans-serif}
+.bar .yes,.key .yes:before{color:var(--green);background:var(--bgg);border-color:var(--gd)}
+.bar .wait,.key .wait:before{color:var(--purple);background:var(--bgp);border-color:var(--pd)}
+.bar .no{background:var(--soft);border:1px dashed var(--dash);text-decoration-thickness:2px;color:var(--gone)}
+.bar .empty{border:1px dashed var(--dash);color:var(--muted);background:var(--soft);font-weight:400}
+.key{display:flex;gap:17px;color:var(--muted);font-size:13.5px}
+.key span{display:flex;align-items:center;gap:6px}
+.key span:before{content:"";display:inline-block;border:1px solid;width:12px;height:12px;border-radius:3px}
+.line .name{font-size:15px;font-weight:600}
+.line p{line-height:1.32;font-size:14px}
+#rollback .line{grid-template-columns:139px 292px auto;min-height:57px}
+#rollback .bar .state{width:70px;height:34px;color:var(--blue);background:var(--bgb);border-color:var(--bd);font-size:14px}
+#rollback .bar .selected{border:2px solid var(--gd);color:var(--green);background:var(--bgg)}
+#rollback .bar{gap:5px}
+#rollback .bar .state.first{width:117px;font:600 14px/1 "Segoe UI",sans-serif}
+.plus{font-size:16px;color:var(--muted);margin:0 2px}
+#rollback .head{margin:0 0 5px}
+#rollback>p{padding:0 0 11px;border-bottom:1px solid var(--line)}
+#rollback .bar .state:not(.first){width:68px}
+#rollback footer{font-size:13.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:8px}
+</style>
+<figure id="rollback">
+  <div class="head"><h2>Rolling back to the state after b</h2></div>
+  <p>The target processes a with three drafts (b, c, d). The sampler accepts b and rejects c.</p>
+  <div class="line">
+    <div class="name">Full snapshots</div>
+    <div class="bar"><span class="state">S(a)</span><span class="state selected">S(ab)</span><span class="state">S(abc)</span><span class="state">S(abcd)</span></div>
+    <p>Store four full states.<br>Restore the one after b.</p>
+  </div>
+  <div class="line">
+    <div class="name">ReplaySSM</div>
+    <div class="bar"><span class="state first">State before a</span><div class="plus">+</div><span class="yes">a</span><span class="yes">b</span><del class="no">c</del><del class="no">d</del></div>
+    <p>Store one full state.<br>Replay a and b on the next scan.</p>
+  </div>
+  <footer>Each small box holds one token’s inputs (x, dt, B). The next scan ignores the crossed-out rows.</footer>
+</figure>
+<figure id="window">
+  <div class="head">
+    <h2>Start with 12 of 16 rows filled</h2>
+    <div class="key"><span class="yes">Accepted</span><span class="wait">Current block</span></div>
+  </div>
+  <div class="cap"><b>Ordinary decoding</b><span>One token at a time</span></div>
+  <div class="line">
+    <div class="name">Decode a → b → c → d</div>
+    <div class="bar"><span class="prev yes">12 earlier tokens</span><span class="yes">a</span><span class="yes">b</span><span class="yes">c</span><span class="yes">d</span></div>
+    <p><strong>Save the state after d.</strong><br>The next window starts empty.</p>
+  </div>
+  <div class="cap"><b>Speculative verification</b><span>One block at a time</span></div>
+  <div class="line">
+    <div class="name">Verify a, b, c, d</div>
+    <div class="bar"><span class="prev yes">12 earlier tokens</span><span class="wait">a</span><span class="wait">b</span><span class="wait">c</span><span class="wait">d</span></div>
+    <p><strong>Keep the old checkpoint.</strong><br>The four inputs fit exactly.</p>
+  </div>
+  <div class="line">
+    <div class="name">Keep a and b</div>
+    <div class="bar"><span class="prev yes">12 earlier tokens</span><span class="yes">a</span><span class="yes">b</span><del class="no">c</del><del class="no">d</del></div>
+    <p>14 tokens are now valid.<br>Replace c with r. Discard d.</p>
+  </div>
+  <div class="line">
+    <div class="name">Verify r, e, f, g</div>
+    <div class="bar"><span class="wait">r</span><span class="wait">e</span><span class="wait">f</span><span class="wait">g</span><span class="prev empty">12 free rows</span></div>
+    <p><strong>14 + 4 exceeds 16.</strong> Save the state after b, then buffer r, e, f, g.</p>
+  </div>
+</figure>
+</html>
