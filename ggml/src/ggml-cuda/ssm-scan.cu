@@ -152,7 +152,7 @@ struct ssm_replay_args {
 };
 
 // assumes as many threads as d_state
-template <int c_factor, int d_state, bool replay, bool indexed>
+template <int c_factor, int d_state, bool tree, bool replay>
 __global__ void __launch_bounds__(d_state, 1)
     ssm_scan_f32_group(
         const float * src0_ptr, const float * src1_ptr, const float * src2_ptr,
@@ -162,7 +162,7 @@ __global__ void __launch_bounds__(d_state, 1)
         const int src2_nb1, const int src2_nb2, const int src3_nb1,
         const int src4_nb2, const int src4_nb3, const int src5_nb2, const int src5_nb3,
         char * s_base, const int64_t s_slot_bytes, const int64_t n_head, const int64_t d_head, const int64_t n_group, const int64_t n_tok, const int64_t K,
-        const ssm_replay_args rep) {
+        const int32_t * parents, const ssm_replay_args rep) {
     const float   * GGML_CUDA_RESTRICT src0 = src0_ptr;
     const float   * GGML_CUDA_RESTRICT src1 = src1_ptr;
     const float   * GGML_CUDA_RESTRICT src2 = src2_ptr;
@@ -252,11 +252,11 @@ __global__ void __launch_bounds__(d_state, 1)
     }
 
     for (int64_t i = 0; i < n_tok; i++) {
-        if constexpr (indexed) {
+        if constexpr (tree && replay) {
             // Only the first six of eight nodes can be revisited. Each lane reads its own state elements.
             __shared__ float saved[8 - 2][c_factor][d_state];
             if (i > 0) {
-                const int parent = src6[2 + i];
+                const int parent = parents[i];
                 if (parent < 0 || parent >= i) {
                     __trap();
                 }
@@ -269,6 +269,14 @@ __global__ void __launch_bounds__(d_state, 1)
                         state[j] = saved[parent][j][threadIdx.x];
                     }
                 }
+            }
+        } else if (tree && i > 0 && parents[i] != i - 1) {
+            // Each lane owns its state components for every node in the tree.
+            const int64_t slot = n_tok - 1 - parents[i];
+            const float * parent_state = (const float *) ((const char *) s_warp + slot * s_slot_bytes);
+#pragma unroll
+            for (int j = 0; j < c_factor; ++j) {
+                state[j] = parent_state[WARP_SIZE * j + lane];
             }
         }
         // NOTE: dt_soft_plus, dA and x_dt have the same value for a warp here.
@@ -315,14 +323,15 @@ __global__ void __launch_bounds__(d_state, 1)
     }
 }
 
-template <bool replay, bool indexed = false>
+template <bool replay>
 static void ssm_scan_f32_cuda(const float * src0, const float * src1, const float * src2, const float * src3,
                               const float * src4, const float * src5, const int32_t * src6, float * dst,
                               const int src0_nb2, const int src0_nb3, const int src1_nb2, const int src1_nb3, const int src2_nb1,
                               const int src2_nb2, const int src3_nb1, const int src4_nb2, const int src4_nb3, const int src5_nb2,
                               const int src5_nb3, const int64_t s_off, const int64_t d_state, const int64_t head_dim,
                               const int64_t n_head, const int64_t n_group, const int64_t n_tok, const int64_t n_seq,
-                              const int64_t K, const ggml_cuda_ssm_scan_fused_cache * cache, const ssm_replay_args & rep, cudaStream_t stream) {
+                              const int64_t K, const ggml_cuda_ssm_scan_fused_cache * cache, const int32_t * parents,
+                              const ssm_replay_args & rep, cudaStream_t stream) {
     // when fused, the states go straight into the recurrent cache and the dst tail is left alone
     char * const  s_base       = cache ? (char *) cache->data : (char *) dst + s_off;
     const int64_t s_slot_bytes = cache ? cache->slot_stride * (int64_t) sizeof(float) : n_seq * (int64_t) src0_nb3;
@@ -330,48 +339,24 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
     // NOTE: if you change conditions here, be sure to update the corresponding supports_op condition!
     if (replay || src3_nb1 == sizeof(float)) {
         // Mamba-2
-        if (d_state == 64) { // Zamba2
-            constexpr int threads   = 64;
+        auto launch_group = [&](auto state_size) {
+            constexpr int threads = decltype(state_size)::value;
             constexpr int num_warps = threads/WARP_SIZE;
-
-            const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
-            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
-            ggml_cuda_kernel_launch(ssm_scan_f32_group<64/WARP_SIZE, 64, replay, indexed>, launch_params,
+            const dim3 blocks((n_head*head_dim + num_warps - 1)/num_warps, n_seq, 1);
+            const ggml_cuda_kernel_launch_params launch_params(blocks, threads, 0, stream);
+            auto kernel = parents ? ssm_scan_f32_group<num_warps, threads, true, replay>
+                                  : ssm_scan_f32_group<num_warps, threads, false, replay>;
+            ggml_cuda_kernel_launch(kernel, launch_params,
                     src0, src1, src2, src3, src4, src5, src6, dst,
                     src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
-                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K, rep);
-        } else if (d_state == 96) {
-            constexpr int threads   = 96;
-            constexpr int num_warps = threads/WARP_SIZE;
-
-            const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
-            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
-            ggml_cuda_kernel_launch(ssm_scan_f32_group<96/WARP_SIZE, 96, replay, indexed>, launch_params,
-                    src0, src1, src2, src3, src4, src5, src6, dst,
-                    src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
-                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K, rep);
-        } else if (d_state == 128) {
-            constexpr int threads   = 128;
-            constexpr int num_warps = threads/WARP_SIZE;
-
-            const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
-            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
-            ggml_cuda_kernel_launch(ssm_scan_f32_group<128/WARP_SIZE, 128, replay, indexed>, launch_params,
-                    src0, src1, src2, src3, src4, src5, src6, dst,
-                    src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
-                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K, rep);
-        } else if (d_state == 256) { // Falcon-H1
-            constexpr int threads   = 256;
-            constexpr int num_warps = threads/WARP_SIZE;
-
-            const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
-            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
-            ggml_cuda_kernel_launch(ssm_scan_f32_group<256/WARP_SIZE, 256, replay, indexed>, launch_params,
-                    src0, src1, src2, src3, src4, src5, src6, dst,
-                    src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
-                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K, rep);
-        } else {
-            GGML_ABORT("doesn't support d_state!=(64, 96, 128 or 256).");
+                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K, parents, rep);
+        };
+        switch (d_state) {
+            case 64:  launch_group(std::integral_constant<int, 64>{}); break;
+            case 96:  launch_group(std::integral_constant<int, 96>{}); break;
+            case 128: launch_group(std::integral_constant<int, 128>{}); break;
+            case 256: launch_group(std::integral_constant<int, 256>{}); break;
+            default:  GGML_ABORT("unsupported Mamba-2 state dimension");
         }
     } else {
         // Mamba-1
@@ -928,25 +913,26 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
     GGML_ASSERT(src5->nb[2] <= (size_t)INT_MAX);
     GGML_ASSERT(src5->nb[3] <= (size_t)INT_MAX);
 
+    const int32_t * parents = dst->op == GGML_OP_SSM_SCAN_TREE ? (const int32_t *) dst->src[7]->data : nullptr;
     ssm_replay_args rep = {};
     if (replay) {
-        if (src6->ne[1] > 2) {
-            GGML_ASSERT(n_s == 1 && n_t > 0 && n_t <= 8 && src6->ne[1] == 2 + n_t && ggml_get_op_params_i32(dst, 1) == 2);
-        }
         rep.x      = (const float *) dst->src[6]->data;
         rep.dt     = (const float *) dst->src[7]->data;
         rep.B      = (const float *) dst->src[8]->data;
         rep.update = src6->ne[1] >= 2 ? src6_d + n_s : nullptr;
         rep.n_pend = dst->src[6]->ne[2];
         rep.keep   = ggml_get_op_params_i32(dst, 1) == 2;
+        if (src6->ne[1] > 2) {
+            GGML_ASSERT(n_s == 1 && n_t > 0 && n_t <= 8 && src6->ne[1] == 2 + n_t && rep.keep);
+            parents = src6_d + 2;
+        }
     }
     const auto scan = [&](int64_t n_tokens) {
-        const auto launch = !replay ? ssm_scan_f32_cuda<false> :
-            src6->ne[1] > 2 ? ssm_scan_f32_cuda<true, true> : ssm_scan_f32_cuda<true>;
+        const auto launch = replay ? ssm_scan_f32_cuda<true> : ssm_scan_f32_cuda<false>;
         launch(src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dst_d,
                src0->nb[2], src0->nb[3], src1->nb[2], src1->nb[3], src2->nb[1], src2->nb[2],
                src3->nb[1], src4->nb[2], src4->nb[3], src5->nb[2], src5->nb[3],
-               s_off, nc, nr, nh, ng, n_tokens, n_s, K, cache, rep, stream);
+               s_off, nc, nr, nh, ng, n_tokens, n_s, K, cache, parents, rep, stream);
     };
 
 #if !defined(GGML_USE_HIP)

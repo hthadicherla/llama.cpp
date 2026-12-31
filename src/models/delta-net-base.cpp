@@ -190,7 +190,8 @@ ggml_tensor * llm_graph_context::build_conv_state_replay(
     }
     ggml_tensor * cols = ggml_concat(ctx0, win, x, 1);
 
-    ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+    // Tree verification gathers whole columns before transposing the per-node windows.
+    ggml_tensor * conv_input = ubatch.tree ? cols : ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     cb(conv_input, "conv_input", il);
 
     // Keep the convolution window aligned with the same pending count as the SSM inputs.
